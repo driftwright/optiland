@@ -7,6 +7,8 @@ import warnings
 import pytest
 
 import optiland.backend as be
+from optiland.materials import IdealMaterial
+from optiland.optic import Optic
 from optiland.optimization import glass_expert, optimization
 from optiland.samples.microscopes import (
     Microscope20x,
@@ -14,6 +16,32 @@ from optiland.samples.microscopes import (
     UVReflectingMicroscope,
 )
 from optiland.samples.objectives import CookeTriplet
+
+from .utils import assert_allclose
+
+
+def _singlet(radius: float = 20.0) -> Optic:
+    optic = Optic()
+    optic.surfaces.add(index=0, thickness=10.0, material=IdealMaterial(1.0))
+    optic.surfaces.add(
+        index=1,
+        radius=radius,
+        thickness=5.0,
+        material=IdealMaterial(1.5),
+        is_stop=True,
+    )
+    optic.surfaces.add(index=2, material=IdealMaterial(1.5))
+    optic.wavelengths.add(0.55, is_primary=True)
+    return optic
+
+
+def _pickup_chain() -> tuple[Optic, Optic, Optic]:
+    """Build cfg0 <- cfg1 <- cfg2, where each arrow is a radius pickup."""
+    cfg0, cfg1, cfg2 = _singlet(), _singlet(), _singlet()
+    cfg1.pickups.add(1, "radius", 1, scale=1.02, offset=-0.2, source_optic=cfg0)
+    cfg2.pickups.add(1, "radius", 1, scale=0.97, offset=0.3, source_optic=cfg1)
+    cfg0.updater.set_radius(21.5, 1)
+    return cfg0, cfg1, cfg2
 
 
 class TestOptimizationProblem:
@@ -116,6 +144,56 @@ class TestOptimizationProblem:
         )
         problem.update_optics()
         # No assertion needed, just ensure no exceptions are raised
+
+    def test_update_optics_direct_pickup(self, set_test_backend):
+        cfg0, cfg1, _ = _pickup_chain()
+        problem = optimization.OptimizationProblem()
+        problem.add_variable(cfg0, "radius", surface_number=1)
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg1})
+        problem.update_optics()
+        assert_allclose(cfg1.surfaces.radii[1], 1.02 * 21.5 - 0.2)
+
+    def test_update_optics_pickup_chain(self, set_test_backend):
+        cfg0, cfg1, cfg2 = _pickup_chain()
+        problem = optimization.OptimizationProblem()
+        problem.add_variable(cfg0, "radius", surface_number=1)
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg1})
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg2})
+        problem.update_optics()
+        expected_cfg1 = 1.02 * 21.5 - 0.2
+        assert_allclose(cfg1.surfaces.radii[1], expected_cfg1)
+        assert_allclose(cfg2.surfaces.radii[1], 0.97 * expected_cfg1 + 0.3)
+
+    def test_update_optics_pickup_chain_unfavourable_order(self, set_test_backend):
+        cfg0, cfg1, cfg2 = _pickup_chain()
+        problem = optimization.OptimizationProblem()
+        problem.add_variable(cfg0, "radius", surface_number=1)
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg2})
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg1})
+        problem.update_optics()
+        expected_cfg1 = 1.02 * 21.5 - 0.2
+        assert_allclose(cfg1.surfaces.radii[1], expected_cfg1)
+        assert_allclose(cfg2.surfaces.radii[1], 0.97 * expected_cfg1 + 0.3)
+
+    def test_update_optics_pickup_source_without_operand(self, set_test_backend):
+        cfg0, cfg1, cfg2 = _pickup_chain()
+        problem = optimization.OptimizationProblem()
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg2})
+        problem.update_optics()
+        assert_allclose(cfg1.surfaces.radii[1], 21.73)
+        assert_allclose(cfg2.surfaces.radii[1], 21.3781)
+        problem.update_optics()
+        assert_allclose(cfg1.surfaces.radii[1], 21.73)
+        assert_allclose(cfg2.surfaces.radii[1], 21.3781)
+
+    def test_update_optics_pickup_cycle(self, set_test_backend):
+        cfg1, cfg2 = _singlet(), _singlet()
+        cfg1.pickups.add(1, "radius", 1, source_optic=cfg2)
+        cfg2.pickups.add(1, "radius", 1, source_optic=cfg1)
+        problem = optimization.OptimizationProblem()
+        problem.add_operand(operand_type="f2", input_data={"optic": cfg1})
+        with pytest.raises(ValueError, match="[Cc]ircular pickup"):
+            problem.update_optics()
 
     def test_operand_info(self, capsys):
         lens = UVReflectingMicroscope()

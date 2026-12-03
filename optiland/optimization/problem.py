@@ -550,19 +550,67 @@ class OptimizationProblem:
         """Update all optics considered in the optimization problem.
 
         The optics that own variables are updated first, so that configurations
-        linked to them by pickups read the new values. Every other optic
-        referenced by an operand is then updated, each optic once per call.
+        linked to them by pickups read the new values. Every optic referenced
+        by an operand, and every optic those depend on through a pickup, is
+        then updated in dependency order, each optic once per call.
+
+        Raises:
+            ValueError: If the optics form a cycle of inter-optic pickups.
         """
         variable_optics = {var.optic for var in self.variables}
-        for optic in variable_optics:
-            optic.updater.update()
-
         operand_optics = {
             op.input_data["optic"]
             for op in self.operands
             if op.input_data and op.input_data.get("optic") is not None
         }
-        for optic in operand_optics - variable_optics:
+
+        # An edge points from a pickup's source optic to its target optic, so
+        # sources are updated before the optics that read them. Same-optic
+        # pickups are not inter-optic edges.
+        dependencies: dict[Optic, set[Optic]] = {}
+        pending = list(variable_optics)
+        pending.extend(
+            optic for optic in operand_optics if optic not in variable_optics
+        )
+        while pending:
+            optic = pending.pop()
+            if optic in dependencies:
+                continue
+            sources = {
+                pickup.source_optic
+                for pickup in optic.pickups.pickups
+                if pickup.source_optic is not None and pickup.source_optic is not optic
+            }
+            dependencies[optic] = sources
+            pending.extend(source for source in sources if source not in dependencies)
+
+        order: list[Optic] = []
+        visiting: set[Optic] = set()
+        visited: set[Optic] = set()
+
+        def visit(optic: Optic) -> None:
+            if optic in visited:
+                return
+            if optic in visiting:
+                raise ValueError(
+                    "Circular pickup dependency detected; cannot determine an "
+                    "update order for update_optics()."
+                )
+            visiting.add(optic)
+            for source in dependencies[optic]:
+                visit(source)
+            visiting.remove(optic)
+            visited.add(optic)
+            order.append(optic)
+
+        # Visit variable owners first to keep the historical ordering for
+        # directly-linked optics.
+        for optic in variable_optics:
+            visit(optic)
+        for optic in operand_optics:
+            visit(optic)
+
+        for optic in order:
             optic.updater.update()
 
     def operand_info(self):
